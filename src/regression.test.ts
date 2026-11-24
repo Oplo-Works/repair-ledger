@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { detectDefectCategories, buildClassifyPrompt, highlightFacts, hasHangul, applyEdit, applyManualEntry, resolveConfirmationSource, canConfirm, canTransition, type RepairRecord } from "./domain";
+import { detectDefectCategories, buildClassifyPrompt, highlightFacts, hasHangul, applyEdit, applyManualEntry, resolveConfirmationSource, canConfirm, canTransition, validateLetter, letterNeedsInvalidation, type RepairRecord, type Letter } from "./domain";
 
 // Regression fixtures: memos and summaries are the measured outputs from Day-2 / pre-freeze runs
 // (docs/day2/benchmark-schemaB-raw.json, docs/freeze/korean-batch-raw.json). If a future change
@@ -88,5 +88,45 @@ describe("regression 3: Korean meaning-shift case (pre-freeze Test 1, #2)", () =
     const edited = applyEdit(rec, "Corrected by user after comparing with the original.");
     expect(edited.rawText).toBe(memo);
     expect(edited.status).toBe("Needs Review");
+  });
+});
+
+describe("regression audit Fix 1: edit demotion from both entry points", () => {
+  const confirmedRec: RepairRecord = {
+    id: "f1", rawText: "No heat in bedroom.", aiText: "{\"category\":\"heating\",\"summary\":\"No heat in bedroom.\"}",
+    confirmedText: "No heat in bedroom.", confirmationSource: "model",
+    category: "heating", occurredOn: "2026-11-24", location: "Bedroom",
+    suggestedOccurredOn: null, suggestedLocation: null,
+    status: "Included in Letter", inferenceSource: "on_device", latencyMs: 5000, createdAt: 1,
+  };
+  const validLetter: Letter = {
+    id: "l-f1",
+    sentences: [{ text: "There is no heat in the bedroom.", sourceRecordIds: ["f1"] }],
+    inferenceSource: "in_cloud", latencyMs: 1800, model: "gemini-3.5-flash-lite",
+    status: "Valid", createdAt: 2,
+  };
+
+  it("editing a Confirmed / Included in Letter record in the review box demotes it to Needs Review, re-enables Confirm & Save, and invalidates citing letters", () => {
+    const edited = applyManualEntry(confirmedRec, { text: "No heat in bedroom since 8am." });
+    const demoted = applyEdit(edited, edited.confirmedText ?? "");
+    expect(demoted.status).toBe("Needs Review");
+    expect(demoted.confirmedText).toBe("No heat in bedroom since 8am.");
+    expect(canConfirm(demoted.status, demoted.confirmedText ?? "")).toBe(true);
+    expect(letterNeedsInvalidation(validLetter, demoted.id)).toBe(true);
+  });
+
+  it("demoted record fails letter ID validation if cited, preventing unconfirmed text from entering a letter", () => {
+    const demoted = applyEdit(confirmedRec, confirmedRec.confirmedText ?? "");
+    expect(demoted.status).toBe("Needs Review");
+    const check = validateLetter(validLetter.sentences, [demoted]);
+    expect(check.ok).toBe(false);
+    if (!check.ok) expect(check.badIds).toContain("f1");
+  });
+
+  it("editing a Needs Review or Draft record causes no confirm-demotion transition", () => {
+    const draft: RepairRecord = { ...confirmedRec, status: "Draft" };
+    expect(applyEdit(draft, "Updated draft").status).toBe("Draft");
+    const review: RepairRecord = { ...confirmedRec, status: "Needs Review" };
+    expect(applyEdit(review, "Updated review").status).toBe("Needs Review");
   });
 });

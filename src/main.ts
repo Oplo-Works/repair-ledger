@@ -6,11 +6,13 @@ import { applyEdit, letterNeedsInvalidation, sortTimeline, hasHangul, highlightF
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const el = {
   env: $("env"), modelStatus: $("modelStatus"), diagAvail: $("diagAvail"), downloadProgress: $("downloadProgress"),
+  prepareBtn: $<HTMLButtonElement>("prepareBtn"),
   date: $<HTMLInputElement>("dateInput"), loc: $<HTMLInputElement>("locInput"), memo: $<HTMLTextAreaElement>("memoInput"),
   classifyBtn: $<HTMLButtonElement>("classifyBtn"), classifyResult: $("classifyResult"), reviewBox: $("reviewBox"),
   consent1: $<HTMLInputElement>("consent1"), confirmBtn: $<HTMLButtonElement>("confirmBtn"), saveStatus: $("saveStatus"),
   recordList: $("recordList"), letterPreview: $("letterPreview"), consent2: $<HTMLInputElement>("consent2"),
-  letterBtn: $<HTMLButtonElement>("letterBtn"), letterOut: $("letterOut"), copyLetterBtn: $<HTMLButtonElement>("copyLetterBtn"),
+  letterBtn: $<HTMLButtonElement>("letterBtn"), letterOut: $("letterOut"),
+  copyLetterBtn: $<HTMLButtonElement>("copyLetterBtn"), exportLetterBtn: $<HTMLButtonElement>("exportLetterBtn"),
 };
 
 let uid: string | null = null;
@@ -19,6 +21,9 @@ let letters: Letter[] = [];
 let current: RepairRecord | null = null; // record in the review box
 const selected = new Set<string>();
 let modelReady = false;
+let prepareBusy = false;
+let classifyBusy = false;
+let letterBusy = false;
 
 const badge = (r: { inferenceSource: string | null; latencyMs: number | null }) =>
   r.inferenceSource ? `<span class="badge" data-badge="inference" data-source="${r.inferenceSource}">inferenceSource=${r.inferenceSource} · ${r.latencyMs ?? "?"} ms</span>` : "";
@@ -76,7 +81,10 @@ async function initStore() {
   // includeMetadataChanges is required: a write ack changes only snapshot metadata (hasPendingWrites),
   // not document data, so without it the listener never re-fires and the label sticks at "sync pending" (P2).
   onSnapshot(collection(db!, "users", uid, "records"), { includeMetadataChanges: true }, (snap) => {
-    records = snap.docs.map((d) => d.data() as RepairRecord);
+    records = snap.docs.map((d) => {
+      const data = d.data() as RepairRecord;
+      return current && data.id === current.id && current.status === "Needs Review" ? current : data;
+    });
     if (snap.metadata.hasPendingWrites) el.saveStatus.dataset.stage = "pending";
     else if (!saveAttempted) delete el.saveStatus.dataset.stage;
     else if (snap.metadata.fromCache) el.saveStatus.dataset.stage = "device";
@@ -92,7 +100,10 @@ async function initStore() {
 void initStore().catch((e) => { delete el.saveStatus.dataset.stage; el.saveStatus.textContent = `Auth/Firestore error: ${String(e)}`; });
 
 // ---- model lifecycle (first-screen UI) ----
-$("prepareBtn").addEventListener("click", async () => {
+el.prepareBtn.addEventListener("click", async () => {
+  if (prepareBusy) return;
+  prepareBusy = true;
+  el.prepareBtn.disabled = true;
   el.modelStatus.textContent = "Preparing on-device model (download may take several minutes)…";
   try {
     await prepareDeviceModel((pct) => { el.downloadProgress.textContent = `Download progress: ${pct}%`; });
@@ -101,6 +112,9 @@ $("prepareBtn").addEventListener("click", async () => {
   } catch (e) {
     modelReady = false;
     el.modelStatus.innerHTML = `<span class="warn">On-device model not available: ${String(e)}. No cloud fallback was used. If this profile has no official flag setup, the unsupported guidance above is the correct result for this profile.</span>`;
+  } finally {
+    prepareBusy = false;
+    el.prepareBtn.disabled = false;
   }
   void renderEnv();
 });
@@ -110,8 +124,11 @@ el.memo.addEventListener("input", () => { $("koreanBanner").hidden = !/[ㄱ-ㅎ�
 
 // ---- step 1: local classification (ONLY_ON_DEVICE, no fallback) ----
 el.classifyBtn.addEventListener("click", async () => {
+  if (classifyBusy) return;
   const rawText = el.memo.value.trim();
   if (!rawText) { el.classifyResult.innerHTML = `<span class="warn">Enter an English memo first.</span>`; return; }
+  classifyBusy = true;
+  el.classifyBtn.disabled = true;
   const rec: RepairRecord = {
     id: crypto.randomUUID(), rawText, aiText: null, confirmedText: null, confirmationSource: null, category: "unknown",
     occurredOn: el.date.value, location: el.loc.value.trim(), suggestedOccurredOn: null, suggestedLocation: null,
@@ -139,7 +156,11 @@ el.classifyBtn.addEventListener("click", async () => {
     rec.status = "Needs Review";
     el.classifyResult.innerHTML = `<span class="warn">On-device model preparation failed: ${String(e)}<br/>Raw text preserved as “Needs Review”. No cloud request was sent.</span>`;
     renderReview();
-  } finally { clearInterval(timer); }
+  } finally {
+    clearInterval(timer);
+    classifyBusy = false;
+    el.classifyBtn.disabled = false;
+  }
 });
 
 async function classifyOnce(rec: RepairRecord) {
@@ -186,22 +207,35 @@ function renderReview() {
     (r.confirmationSource ? `<br/><span class="badge" data-badge="provenance" data-provenance="${r.confirmationSource}">${r.confirmationSource === "manual" ? "Entered manually by user (no model classification)" : "Model-classified, user-confirmed"}</span>` : "");
   // Manual entry wiring: every keystroke/change updates record state immediately, so any
   // re-render (consent toggle, snapshot, status change) redraws from state and cannot wipe input.
-  ($("confirmedText") as HTMLTextAreaElement).addEventListener("input", (e) => {
+  function onReviewFieldEdit(entry: { text?: string; category?: RepairRecord["category"]; occurredOn?: string; location?: string }) {
     if (!current) return;
-    current = applyManualEntry(current, { text: (e.target as HTMLTextAreaElement).value });
+    const wasConfirmed = current.status === "Confirmed" || current.status === "Included in Letter";
+    current = applyManualEntry(current, entry);
+    if (wasConfirmed) {
+      current = applyEdit(current, current.confirmedText ?? "");
+      records = records.map((r) => (r.id === current!.id ? current! : r));
+      selected.delete(current.id);
+      const chip = el.reviewBox.querySelector<HTMLElement>(".chip");
+      if (chip) { chip.dataset.status = current.status; chip.textContent = current.status; }
+      void persistRecord({ ...current }).catch((e) => { delete el.saveStatus.dataset.stage; el.saveStatus.textContent = `Save state: 4) sync failed — ${String(e)}`; });
+      void invalidateLettersFor(current.id);
+      renderRecords();
+    } else if (records.some((r) => r.id === current!.id)) {
+      records = records.map((r) => (r.id === current!.id ? current! : r));
+    }
     updateConfirmBtn();
+  }
+  ($("confirmedText") as HTMLTextAreaElement).addEventListener("input", (e) => {
+    onReviewFieldEdit({ text: (e.target as HTMLTextAreaElement).value });
   });
   ($("categorySelect") as HTMLSelectElement).addEventListener("change", (e) => {
-    if (!current) return;
-    current = applyManualEntry(current, { category: (e.target as HTMLSelectElement).value as RepairRecord["category"] });
+    onReviewFieldEdit({ category: (e.target as HTMLSelectElement).value as RepairRecord["category"] });
   });
   ($("reviewDate") as HTMLInputElement).addEventListener("input", (e) => {
-    if (!current) return;
-    current = applyManualEntry(current, { occurredOn: (e.target as HTMLInputElement).value });
+    onReviewFieldEdit({ occurredOn: (e.target as HTMLInputElement).value });
   });
   ($("reviewLocation") as HTMLInputElement).addEventListener("input", (e) => {
-    if (!current) return;
-    current = applyManualEntry(current, { location: (e.target as HTMLInputElement).value });
+    onReviewFieldEdit({ location: (e.target as HTMLInputElement).value });
   });
   updateConfirmBtn();
 }
@@ -224,6 +258,9 @@ el.confirmBtn.addEventListener("click", async () => {
   // Non-blocking save: reflect on device immediately, let the snapshot listener report sync stages.
   // The screen never waits for the server acknowledgement (offline saves settle as "sync pending").
   current.status = "Confirmed";
+  records = records.some((r) => r.id === current!.id)
+    ? records.map((r) => (r.id === current!.id ? current! : r))
+    : [...records, current];
   el.saveStatus.dataset.stage = "device";
   el.saveStatus.textContent = "Save state: 1) device reflected";
   void persistRecord({ ...current }).catch((e) => { delete el.saveStatus.dataset.stage; el.saveStatus.textContent = `Save state: 4) sync failed — ${String(e)}`; });
@@ -257,9 +294,17 @@ function renderRecords() {
   el.recordList.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", async (e) => {
     const id = (e.target as HTMLButtonElement).dataset.edit!;
     const rec = records.find((r) => r.id === id); if (!rec) return;
+    const wasConfirmed = rec.status === "Confirmed" || rec.status === "Included in Letter";
     current = applyEdit(rec, rec.confirmedText ?? rec.rawText); // edit invalidates confirmation
-    await invalidateLettersFor(id);
+    records = records.map((r) => (r.id === id ? current! : r));
+    selected.delete(id);
     renderReview();
+    renderRecords();
+    el.reviewBox.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (wasConfirmed) {
+      void persistRecord({ ...current }).catch((err) => { delete el.saveStatus.dataset.stage; el.saveStatus.textContent = `Save state: 4) sync failed — ${String(err)}`; });
+      await invalidateLettersFor(id);
+    }
   }));
   el.recordList.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async (e) => {
     const id = (e.target as HTMLButtonElement).dataset.del!;
@@ -272,10 +317,12 @@ function renderRecords() {
 }
 
 // ---- step 4: cloud letter (Consent 2, preview, ID contract) ----
-function selectedRecords() { return sortTimeline(records.filter((r) => selected.has(r.id))); }
+function selectedRecords() {
+  return sortTimeline(records.filter((r) => selected.has(r.id) && (r.status === "Confirmed" || r.status === "Included in Letter")));
+}
 function renderLetterPreview() {
   const sel = selectedRecords();
-  el.letterBtn.disabled = !(sel.length && el.consent2.checked && !configMissing);
+  el.letterBtn.disabled = letterBusy || !(sel.length && el.consent2.checked && !configMissing);
   el.letterPreview.innerHTML = sel.length
     ? `<b>Exactly these ${sel.length} record(s) will be sent to Gemini (${CLOUD_MODEL}):</b><ul>` + sel.map((r) => `<li><code>${r.id}</code> — ${escapeHtml(r.confirmedText ?? r.rawText)}</li>`).join("") + "</ul>"
     : "Select Confirmed records above to preview exactly what will be sent.";
@@ -284,33 +331,53 @@ el.consent2.addEventListener("change", renderLetterPreview);
 
 let lastLetter: Letter | null = null;
 el.letterBtn.addEventListener("click", async () => {
+  if (letterBusy) return;
   const sel = selectedRecords();
   if (!sel.length || !el.consent2.checked) return;
+  letterBusy = true;
+  el.letterBtn.disabled = true;
   delete el.letterOut.dataset.letterStatus;
   el.letterOut.textContent = "Generating in cloud (1 call)…";
   try {
     const r = await generateLetterInCloud(sel);
     lastLetter = { id: crypto.randomUUID(), sentences: r.sentences, inferenceSource: r.inferenceSource, latencyMs: r.latencyMs, model: r.model, status: "Valid", createdAt: Date.now() };
     void persistLetter(lastLetter);
-    for (const rec of sel) { rec.status = "Included in Letter"; void persistRecord(rec).catch(() => {}); }
+    let updateReview = false;
+    for (const rec of sel) {
+      rec.status = "Included in Letter";
+      if (current && current.id === rec.id) { current = { ...current, status: "Included in Letter" }; updateReview = true; }
+      void persistRecord(rec).catch(() => {});
+    }
+    if (updateReview) renderReview();
     renderLetter(); renderRecords();
   } catch (e) {
     // Failure recovery (model-independent): failure state shown, records are preserved, manual retry only — no auto-retry, no silent model switch.
     delete el.letterOut.dataset.letterStatus;
-    el.letterOut.innerHTML = `<span class="warn">Letter generation failed: ${String(e)}</span><br/>Your selected records are preserved and unchanged. No letter was saved.<br/><button id="retryLetterBtn" type="button">Retry generation</button>`;
+    const quotaLine = /429|quota|rate.?limit/i.test(String(e))
+      ? `<br/>This usually means the shared free-tier quota (15 requests per minute) was hit — wait about a minute, then retry.`
+      : "";
+    el.letterOut.innerHTML = `<span class="warn">Letter generation failed: ${String(e)}</span><br/>Your selected records are preserved and unchanged. No letter was saved.${quotaLine}<br/><button id="retryLetterBtn" type="button">Retry generation</button>`;
     $("retryLetterBtn").addEventListener("click", () => el.letterBtn.click());
+  } finally {
+    letterBusy = false;
+    renderLetterPreview();
   }
 });
 
 function renderLetter() {
   const l = [...letters].sort((a, b) => b.createdAt - a.createdAt)[0] ?? lastLetter;
-  if (!l) return;
+  if (!l) {
+    el.copyLetterBtn.disabled = true;
+    el.exportLetterBtn.disabled = true;
+    return;
+  }
   lastLetter = l;
   el.letterOut.dataset.letterStatus = l.status;
   el.letterOut.innerHTML = `<b>Letter (<span class="chip" data-status="${l.status}">${l.status}</span>)</b> ${badge(l)} model=${l.model}<br/>` +
     l.sentences.map((s) => `<p class="sentence">${escapeHtml(s.text)} ${s.sourceRecordIds.map((id) => `<button data-cite="${id}" title="Trace to source record">[${id.slice(0, 8)}…]</button>`).join(" ")}</p>`).join("") +
     (l.status === "Invalidated" ? `<p class="warn">This letter was invalidated because a cited record was edited or deleted. Regenerate it.</p>` : "");
   el.copyLetterBtn.disabled = l.status !== "Valid";
+  el.exportLetterBtn.disabled = l.status !== "Valid";
   el.letterOut.querySelectorAll("[data-cite]").forEach((b) => b.addEventListener("click", (e) => {
     const id = (e.target as HTMLButtonElement).dataset.cite!;
     document.querySelectorAll(".rec").forEach((n) => n.classList.remove("highlight"));
@@ -322,7 +389,7 @@ function renderLetter() {
 el.copyLetterBtn.addEventListener("click", async () => {
   if (lastLetter) await navigator.clipboard.writeText(lastLetter.sentences.map((s) => s.text).join(" "));
 });
-$("exportLetterBtn").addEventListener("click", () => {
+el.exportLetterBtn.addEventListener("click", () => {
   if (!lastLetter || lastLetter.status !== "Valid") return;
   const body = lastLetter.sentences.map((s) => s.text).join("\n\n") +
     `\n\n---\nGenerated by Repair Ledger (model: ${lastLetter.model}, inferenceSource: ${lastLetter.inferenceSource}). Source record IDs: ${[...new Set(lastLetter.sentences.flatMap((s) => s.sourceRecordIds))].join(", ")}`;
@@ -335,6 +402,8 @@ $("exportLetterBtn").addEventListener("click", () => {
 
 // ---- sample data (synthetic, labeled) ----
 $("loadSampleBtn").addEventListener("click", () => {
+  const now = new Date();
+  el.date.value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   el.memo.value = "No heat or hot water since Monday morning. The radiator in the bedroom is cold and the apartment is freezing.";
   el.loc.value = "Bedroom";
   el.classifyResult.innerHTML = `<span class="note">Sample data loaded — this is synthetic demo data, not a real record.</span>`;
