@@ -3,6 +3,7 @@
 Repair Ledger helps an NYC tenant turn short repair memos into a user-confirmed, dated record history: each memo is classified and summarized on-device in Chrome, the tenant compares it against the original and confirms it before saving, and — only when needed — selected confirmed records are combined in one cloud call into a landlord letter whose sentences can be traced back to the source records the model cites for them.
 
 - **Live demo:** https://repair-ledger-6faaa.web.app
+- **Demo video (2:12):** https://www.youtube.com/watch?v=21qgwbSYk8U
 - **Repository:** https://github.com/Oplo-Works/repair-ledger
 - **Built for:** [#BuildHybridAI 2026](https://firebasehybridaihackathon.devpost.com/) — Web / Chrome track
 - **Plan and frozen contract:** `docs/BUILD-PLAN.md` (v2.1), `docs/DATA-CONTRACT.md` (frozen 2026-11-16)
@@ -20,6 +21,9 @@ Judges: use Chrome on desktop. The walkthrough below follows the app's on-screen
    - If the panel instead reports that the on-device model is not available in this profile, that explicit guidance is the expected result for that profile: classification is blocked **before** any cloud call rather than falling back (see "Core technical finding"). If on-device classification is unavailable in your profile, the later screens can still be reached through the manual-entry path described in step 4; records created that way are labelled as manually entered.
 3. **Enter a memo and classify it.** Type a short English memo (or use the loaded sample), fill in date and location, then click **"2. Run on-device classification (ONLY_ON_DEVICE)"**.
    - **What to look at:** the badge on the result. It shows the *actual response value* — it must read `inferenceSource=on_device` plus a latency in ms. The badge is read from the response, not from the requested mode (`src/ai.ts:83-86`).
+
+   ![On-device classification badge showing inferenceSource=on_device and latency in ms](docs/images/shot-badge-ondevice.png)
+   *The badge shows the actual response value, not the requested mode.*
 4. **Compare before saving (section 2).** The review screen puts the original memo next to the model-suggested summary and category. Edit the summary or category if the model got it wrong; for Korean originals the app highlights dates/numbers/amounts/names in the original to support this comparison (see "Limitations"). If a memo appears to mention more than one defect type, a warning is shown because one record holds one category. Check **Consent 1** (the original text will be synced to Firestore) and click **"3. Confirm & save to Firestore"**.
    - **What to look at:** the record's status becomes `Confirmed`, and the save-state label moves through device-reflected → sync-pending → server-reflected.
    - If classification failed or was blocked, the review box still holds the raw text as `Needs Review`, and you may type the summary and pick a category yourself. Such a record is labelled **"Entered manually by user"** so its provenance is visible.
@@ -27,6 +31,9 @@ Judges: use Chrome on desktop. The walkthrough below follows the app's on-screen
    - **What to look at:** the letter's badge reads `inferenceSource=in_cloud` and names the model (`gemini-3.5-flash-lite`). In this app, a letter status of `Valid` means only that every cited record ID passed the app's ID/state validation, including rejecting sentences that carry no citations (`src/domain.ts:106-107`) — it is a technical status, not a statement about legal effect or factual truth. If generation fails with a quota (429) error, wait about a minute and use the Retry generation button; the selected records are preserved.
 6. **Trace a sentence back.** Each letter sentence has a citation button showing the first characters of a record ID beside it. Click it.
    - **What to look at:** the app scrolls to and highlights the exact source record in the timeline, showing its original text and its user-confirmed summary side by side.
+
+   ![Source record highlighted in timeline after clicking a citation](docs/images/shot-citation-highlight.png)
+   *Clicking a citation scrolls to and highlights the exact source record.*
 7. **Optional, if time permits:** edit or delete a record that the letter cites. The letter immediately flips to `Invalidated` and must be regenerated. This is the intended behaviour, not an error state.
 
 ## Why hybrid
@@ -74,7 +81,7 @@ All numbers below are from the dated measurement files linked in each row; value
 | Citation checks on the valid runs in the pre-freeze tests (Test 2: 5 valid of 10 attempts on 4 records; Test 3: 6-record sets, 3/3 valid for each of the two models tested there — gemini-3.5-flash-lite and gemini-4-hydrogen) | Nonexistent cited IDs **0**, uncited sentences **0**, date↔citation mismatches **0**; manual read found no invented facts in those runs | `docs/freeze/FREEZE-TESTS-REPORT.md` Tests 2–3 |
 | Korean on-device batch, 12 memos | Digits/dates/amounts altered: **0 of 12** (meaning-shift and category-miss cases exist — see Limitations) | `docs/freeze/korean-batch-raw.json`, `docs/freeze/FREEZE-TESTS-REPORT.md` Test 1 |
 | Firestore Rules emulator tests | **11/11 pass** | `docs/day2/DAY2-REPORT.md:23` (`A5`), `tests/firestore.rules.test.mjs` |
-| Unit tests | **21/21** at the data-contract freeze (2026-11-16); **29/29** in the current tree after later fixes | `docs/DAY3-REPORT.md:7,24`; current tests in `src/domain.test.ts`, `src/regression.test.ts` |
+| Unit tests | **21/21** at the data-contract freeze (2026-11-16); **32/32** in the current tree after later fixes | `docs/DAY3-REPORT.md:7,24`; current tests in `src/domain.test.ts`, `src/regression.test.ts` |
 
 Measurement conditions: real Chrome **157.0.8103.79** on desktop (an instrumented Chromium stub was identified and excluded from evidence during initial verification), deployed URL https://repair-ledger-6faaa.web.app unless a row says otherwise, all measured 2026-11-16. Note on the 10-attempt cloud run: only 5/10 attempts produced letters; the 5 failures were fetch/quota errors (429, free-tier 15 requests/min/model) during rapid repeated testing, not citation or schema failures (`docs/freeze/FREEZE-TESTS-REPORT.md` Test 2).
 
