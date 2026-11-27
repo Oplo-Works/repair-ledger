@@ -36,6 +36,9 @@ Judges: use Chrome on desktop. The walkthrough below follows the app's on-screen
    *Clicking a citation scrolls to and highlights the exact source record.*
 7. **Optional, if time permits:** edit or delete a record that the letter cites. The letter immediately flips to `Invalidated` and must be regenerated. This is the intended behaviour, not an error state.
 
+   ![Letter flipped to Invalidated after editing a cited record](docs/images/shot-invalidated.png)
+   *A letter citing an edited record flips to Invalidated until regenerated.*
+
 ## Why hybrid
 
 The split follows how often each step runs. Classification repeats for every memo, so it runs on-device and sends nothing to the cloud for that step. Letter synthesis runs once per letter, in the cloud, only after a separate consent and an exact preview of the records to be sent. A cloud-only design would send every memo to a cloud model.
